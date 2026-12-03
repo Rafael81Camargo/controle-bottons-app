@@ -166,6 +166,10 @@ label.chk.off{background:none;color:var(--mut);text-decoration:line-through}
         <h2>Backup dos dados</h2>
         <p class="note" style="margin:0">Guarda tudo (vendas, estoque, orçamentos, preços e recibos) num arquivo. Serve para passar os dados entre o sistema online e o offline, ou de um aparelho para outro.</p>
         <div class="btns"><button class="b" data-act="bksalvar">Salvar backup</button><label class="b" for="bk-file" style="display:inline-flex;align-items:center;margin:0;font-size:16px;cursor:pointer">Abrir backup</label><input type="file" id="bk-file" accept=".json,application/json" hidden></div>
+        <h3>Cópias automáticas</h3>
+        <p class="note" style="margin:0">Todo dia o sistema guarda sozinho uma cópia de tudo e mantém os últimos 30 dias. Se algo der errado, é só voltar para um dia anterior.</p>
+        <div class="row" style="align-items:end"><div><label for="bk-auto">Cópia do dia</label><select id="bk-auto"></select></div><div><button class="b" data-act="bkrestaurar">Usar esta cópia</button></div></div>
+        <p class="note" id="bk-auto-info"></p>
         <div id="bk-conf"></div>
         <p class="note" id="bk-msg"></p>
       </div>
@@ -883,18 +887,67 @@ async function entregar(blob, nome, ok) {
     return code === 'declined' ? 'Download cancelado.' : code === 'rate_limited' ? 'Espere um instante e tente de novo.' : code === 'host_unavailable' ? 'Este aplicativo não salva arquivos. Abra pelo navegador ou pelo computador.' : 'Não consegui baixar (' + (code || 'erro') + ').';
   }
 }
-let backupPendente = null;
+let backupPendente = null, BKS = [], bkFeito = false;
+const BK_MAX = 30, BK_LOCAL = 'controle-bottons:backups', BK_ARQ = 'controle-bottons:ultimo-arquivo';
+const contagem = d => { const n = k => (Array.isArray(d[k]) ? d[k].length : 0); return [pl(n('vendas'), 'venda', 'vendas'), pl(n('orcs'), 'orçamento', 'orçamentos'), pl(n('compras'), 'compra', 'compras'), pl(n('recibos'), 'recibo', 'recibos')].join(', '); };
+function mostrarConfirmacao(d, origem) {
+  backupPendente = d;
+  $('bk-conf').innerHTML = `<div class="alert">${esc(origem)}: ${contagem(d)}.</div><div class="btns"><button class="b pri" data-act="bkconfirmar" data-modo="juntar">Juntar com os dados atuais</button><button class="b" data-act="bkconfirmar" data-modo="substituir">Substituir tudo</button><button class="b" data-act="bkcancelar">Cancelar</button></div><p class="note">Juntar: acrescenta o que falta (vendas, orçamentos, compras…) sem apagar nada. Substituir: os dados atuais${OFFLINE ? ' deste aparelho' : ', de todos que usam o sistema,'} ficam iguais aos da cópia.</p>`;
+}
 function lerBackup(file) {
   const fr = new FileReader();
   fr.onload = () => {
     let d = null;
     try { d = JSON.parse(fr.result); } catch (e) { d = null; }
     if (!d || typeof d !== 'object' || !d.config) { $('bk-msg').textContent = 'Este arquivo não é um backup do Controle de Bottons.'; $('bk-conf').innerHTML = ''; return; }
-    backupPendente = d;
-    const n = k => (Array.isArray(d[k]) ? d[k].length : 0);
-    $('bk-conf').innerHTML = `<div class="alert r">Backup com ${n('vendas')} vendas, ${n('orcs')} orçamentos, ${n('compras')} compras e ${n('recibos')} recibos. Ele vai <b>substituir</b> os dados atuais${OFFLINE ? ' deste aparelho' : ', para todos que usam o sistema'}.</div><div class="btns"><button class="b pri" data-act="bkconfirmar">Substituir os dados</button><button class="b" data-act="bkcancelar">Cancelar</button></div>`;
+    mostrarConfirmacao(d, 'Arquivo de backup');
   };
   fr.readAsText(file);
+}
+function juntar(a, b) {
+  const r = clone(a);
+  for (const k of ['compras', 'vendas', 'despesas', 'orcs', 'ajustes', 'recibos', 'modelos']) {
+    if (!Array.isArray(r[k])) r[k] = [];
+    const mapa = new Map(r[k].map(x => [x.id, x]));
+    for (const x of (b[k] || [])) {
+      if (!x || !x.id) continue;
+      const y = mapa.get(x.id);
+      if (!y) { const c = clone(x); r[k].push(c); mapa.set(x.id, c); }
+      else if (k === 'orcs' && y.status === 'aberto' && x.status && x.status !== 'aberto') Object.assign(y, clone(x));
+    }
+  }
+  r.seq = Math.max(+a.seq || 0, +b.seq || 0); r.seqRec = Math.max(+a.seqRec || 0, +b.seqRec || 0);
+  return r;
+}
+async function listarBackups() {
+  if (OFFLINE) { try { return JSON.parse(localStorage.getItem(BK_LOCAL) || '[]'); } catch (e) { return []; } }
+  if (!ref) return [];
+  try { const q = await ref.collection('backups').get(); return q.docs.map(d => d.data()).filter(b => b && b.id).sort((x, y) => y.id.localeCompare(x.id)); } catch (e) { return []; }
+}
+function renderBackups(lista) {
+  BKS = lista || [];
+  $('bk-auto').innerHTML = BKS.length ? BKS.map(b => `<option value="${esc(b.id)}">${dataBR(b.id)} · ${contagem(b.estado || {})}</option>`).join('') : '<option value="">Ainda não há cópias</option>';
+  let arq = ''; try { arq = OFFLINE ? localStorage.getItem(BK_ARQ) || '' : ''; } catch (e) { arq = ''; }
+  $('bk-auto-info').textContent = (BKS.length ? 'Última cópia automática: ' + dataBR(BKS[0].id) + '.' : 'A primeira cópia automática é feita hoje.') + (OFFLINE ? (arq ? ' Último backup em arquivo neste aparelho: ' + dataBR(arq) + '.' : ' Ainda não há backup em arquivo deste aparelho.') : '');
+}
+async function backupDiario() {
+  if (bkFeito) return;
+  bkFeito = true;
+  const dia = hoje(), lista = await listarBackups();
+  const vazio = !S.compras.length && !S.vendas.length && !S.orcs.length && !S.despesas.length;
+  if (vazio || lista.some(b => b.id === dia)) { renderBackups(lista); return; }
+  const novo = { id: dia, quando: new Date().toISOString(), estado: clone(S) };
+  const todos = [novo, ...lista].sort((x, y) => y.id.localeCompare(x.id));
+  if (OFFLINE) {
+    let l = todos.slice(0, BK_MAX);
+    for (;;) { try { localStorage.setItem(BK_LOCAL, JSON.stringify(l)); break; } catch (e) { if (l.length <= 1) break; l = l.slice(0, -1); } }
+    renderBackups(l); return;
+  }
+  try {
+    await ref.collection('backups').doc(dia).set(novo);
+    for (const v of todos.slice(BK_MAX)) { try { await ref.collection('backups').doc(v.id).delete(); } catch (e) { /* tenta na próxima */ } }
+    renderBackups(todos.slice(0, BK_MAX));
+  } catch (e) { renderBackups(lista); }
 }
 const nomeArqOrc = o => ('Orcamento ' + String(o.num || '').padStart(3, '0') + (o.cliente ? ' - ' + o.cliente : '')).replace(/[\\/:*?"<>|]/g, '').trim() + '.pdf';
 let downloads = null;
@@ -1081,9 +1134,10 @@ document.addEventListener('click', async e => {
   if (a === 'ir') irPara(b.dataset.to);
   else if (a === 'dxmax') { const r = calcOrc(); $('o-dxt').value = 'r'; $('o-dx').value = r.descMax.toFixed(2).replace('.', ','); renderOrc(); }
   else if (a === 'pdf') baixarPDF(() => gerarPDF(), 'Tabela de precos - Bottons.pdf');
-  else if (a === 'bksalvar') { const blob = new Blob([JSON.stringify(S, null, 1)], { type: 'application/json' }); $('bk-msg').textContent = await entregar(blob, 'backup-controle-bottons-' + hoje() + '.json', 'Backup salvo. Guarde o arquivo num lugar seguro.'); }
+  else if (a === 'bksalvar') { const blob = new Blob([JSON.stringify(S, null, 1)], { type: 'application/json' }); $('bk-msg').textContent = await entregar(blob, 'backup-controle-bottons-' + hoje() + '.json', 'Backup salvo. Guarde o arquivo num lugar seguro.'); try { if (OFFLINE) localStorage.setItem(BK_ARQ, hoje()); } catch (e) {} renderBackups(BKS); }
   else if (a === 'bkcancelar') { backupPendente = null; $('bk-conf').innerHTML = ''; $('bk-msg').textContent = 'Nada foi alterado.'; }
-  else if (a === 'bkconfirmar') { if (!backupPendente) return; S = norm(backupPendente); backupPendente = null; $('bk-conf').innerHTML = ''; salvar(); $('bk-msg').textContent = 'Backup aberto. Os dados foram substituídos.'; }
+  else if (a === 'bkconfirmar') { if (!backupPendente) return; const modo = b.dataset.modo; S = modo === 'juntar' ? norm(juntar(S, backupPendente)) : norm(backupPendente); backupPendente = null; $('bk-conf').innerHTML = ''; salvar(); $('bk-msg').textContent = modo === 'juntar' ? 'Pronto: os dados foram juntados.' : 'Pronto: os dados foram substituídos pela cópia.'; }
+  else if (a === 'bkrestaurar') { const c = BKS.find(x => x.id === $('bk-auto').value); if (!c) return; mostrarConfirmacao(c.estado, 'Cópia automática de ' + dataBR(c.id)); }
   else if (a === 'rpdf' || a === 'rhpdf') {
     let m, d, num;
     if (a === 'rhpdf') { const r = (S.recibos || []).find(x => x.id === b.dataset.id); if (!r) return; m = { titulo: r.titulo, corpo: r.corpo }; d = r.d; num = r.num; }
@@ -1169,11 +1223,13 @@ $('r-orc').addEventListener('change', e => puxarOrc(e.target.value));
 ['o-cli', 'o-obs', 'o-ent', 'o-enth', 'o-x1-d', 'o-x1-v', 'o-x2-d', 'o-x2-v', 'o-dx', 'o-dxt'].forEach(id => $(id).addEventListener('input', renderOrc));
 $('o-dxt').addEventListener('change', renderOrc); $('o-ent').addEventListener('change', renderOrc);
 irPara(location.hash.slice(1) || 'painel');
+renderBackups([]);
 $('bk-file').addEventListener('change', e => { const f = e.target.files && e.target.files[0]; if (f) lerBackup(f); e.target.value = ''; });
 if (OFFLINE) {
   try { const t = localStorage.getItem(CHAVE); if (t) S = norm(JSON.parse(t)); } catch (e) { /* começa vazio */ }
   render();
   status('Offline: os dados ficam neste aparelho');
+  backupDiario();
 } else {
 render();
 (async () => {
@@ -1186,7 +1242,7 @@ render();
   ref = db.doc('loja/estado');
   const tm = setTimeout(() => status('Não consegui carregar os dados ainda. Confira a internet.', true), 10000);
   ref.onSnapshot(snap => {
-    if (!snap.metadata.fromCache) clearTimeout(tm);
+    if (!snap.metadata.fromCache) { clearTimeout(tm); setTimeout(backupDiario, 0); }
     S = norm(snap.exists ? snap.data() : null);
     if (!snap.metadata.hasPendingWrites && !snap.metadata.fromCache) status('Tudo salvo');
     render();
